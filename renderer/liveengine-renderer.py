@@ -145,6 +145,18 @@ PLAY_FLAGS = 0x0001 | 0x0002 | 0x0010 | 0x0200 | 0x0400
 OPAQUE_BLACK = 0x000000FF
 
 
+def monitor_identity(monitor) -> tuple:
+    """Return a stable key for retaining windows across monitor hotplug."""
+    try:
+        connector = monitor.get_connector()
+        if connector:
+            return ("connector", str(connector))
+    except (AttributeError, TypeError):
+        pass
+    geo = monitor.get_geometry()
+    return ("geometry", geo.x, geo.y, geo.width, geo.height)
+
+
 def log(message: str) -> None:
     print(f"liveengine-renderer: {message}", file=sys.stderr, flush=True)
 
@@ -456,6 +468,8 @@ class Player:
 class WallpaperWindow(Gtk.ApplicationWindow):
     def __init__(self, app: "RendererApp", monitor: Gdk.Monitor, index: int):
         super().__init__(application=app, title=f"{WINDOW_TITLE_PREFIX}-{index}")
+        self.monitor = None
+        self.monitor_key = None
         self.monitor_index = index
         self.set_decorated(False)
         self.set_resizable(False)
@@ -463,7 +477,7 @@ class WallpaperWindow(Gtk.ApplicationWindow):
         self.set_focusable(False)
         self.set_can_focus(False)
         self.set_opacity(1.0)
-        self.set_default_size(monitor.get_geometry().width, monitor.get_geometry().height)
+        self.update_monitor(monitor, index)
 
         css = Gtk.CssProvider()
         css.load_from_data(
@@ -490,6 +504,22 @@ class WallpaperWindow(Gtk.ApplicationWindow):
         self._crossfade_ms = app.crossfade_ms if app.crossfade else 0
 
         self.connect("realize", self._on_realize)
+
+    def update_monitor(self, monitor: Gdk.Monitor, index: int) -> None:
+        self.monitor = monitor
+        self.monitor_key = monitor_identity(monitor)
+        self.monitor_index = index
+        geo = monitor.get_geometry()
+        # Include the target geometry so Mutter can map this window to the
+        # corresponding output instead of relying on its current window monitor.
+        self.set_title(
+            f"{WINDOW_TITLE_PREFIX}-{index}-{geo.x}-{geo.y}-{geo.width}-{geo.height}"
+        )
+        self.set_default_size(geo.width, geo.height)
+        # Prevent Mutter from shrinking the Wayland xdg_toplevel surface to
+        # the workarea height (e.g. 1920x1040 when the top bar is visible),
+        # which would leave a black strip at the bottom of the 1920x1080 screen.
+        self.set_size_request(geo.width, geo.height)
 
     def _on_realize(self, *_args) -> None:
         try:
@@ -587,6 +617,9 @@ class RendererApp(Gtk.Application):
         self._long_pause_id = 0
         self._stop_id = 0
         self._switch_token = 0
+        self._monitor_model = None
+        self._monitors_changed_id = 0
+        self._monitor_sync_id = 0
         self._node_info = Gio.DBusNodeInfo.new_for_xml(IFACE_XML)
 
     def do_startup(self):
@@ -609,18 +642,58 @@ class RendererApp(Gtk.Application):
         if self.windows:
             return
         display = Gdk.Display.get_default()
-        monitors = display.get_monitors()
-        count = monitors.get_n_items()
-        if count == 0:
-            self.windows.append(self._fallback_window(0))
-            return
-        for i in range(count):
-            monitor = monitors.get_item(i)
-            win = WallpaperWindow(self, monitor, i)
-            win.bind_paintables(self.player_a.paintable, self.player_b.paintable)
-            win.show_slot(self.active_slot)
-            win.present()
-            self.windows.append(win)
+        if display is not None:
+            self._monitor_model = display.get_monitors()
+            self._monitors_changed_id = self._monitor_model.connect(
+                "items-changed", self._on_monitors_changed
+            )
+        self._sync_monitor_windows()
+
+    def _on_monitors_changed(self, *_args) -> None:
+        if self._monitor_sync_id:
+            GLib.Source.remove(self._monitor_sync_id)
+        self._monitor_sync_id = GLib.idle_add(
+            GLib.PRIORITY_DEFAULT_IDLE, self._sync_monitor_windows
+        )
+
+    def _sync_monitor_windows(self, *_args) -> bool:
+        self._monitor_sync_id = 0
+        display = Gdk.Display.get_default()
+        model = display.get_monitors() if display is not None else None
+        monitors = [
+            model.get_item(i) for i in range(model.get_n_items())
+        ] if model is not None else []
+
+        if not monitors:
+            if len(self.windows) == 1 and self.windows[0].monitor is None:
+                return GLib.SOURCE_REMOVE
+            for window in self.windows:
+                window.destroy()
+            fallback = self._fallback_window(0)
+            fallback.monitor = None
+            fallback.monitor_key = None
+            self.windows = [fallback]
+            return GLib.SOURCE_REMOVE
+
+        existing = {window.monitor_key: window for window in self.windows}
+        updated = []
+        for index, monitor in enumerate(monitors):
+            key = monitor_identity(monitor)
+            window = existing.pop(key, None)
+            if window is None:
+                window = WallpaperWindow(self, monitor, index)
+                window.bind_paintables(self.player_a.paintable, self.player_b.paintable)
+                window.show_slot(self.active_slot)
+                window.present()
+            else:
+                window.update_monitor(monitor, index)
+            window.set_opacity(0.0 if index in self.paused_monitors else 1.0)
+            updated.append(window)
+
+        for window in existing.values():
+            window.destroy()
+        self.windows = updated
+        return GLib.SOURCE_REMOVE
 
     def _fallback_window(self, index):
         geo = Gdk.Rectangle()
@@ -763,7 +836,7 @@ class RendererApp(Gtk.Application):
 
     def apply_activity_fps(self) -> None:
         configured = max(5, min(60, int(self.fps)))
-        effective = min(configured, 10) if self.activity_mode in ("overview", "switcher") else configured
+        effective = min(configured, 30) if self.activity_mode in ("overview", "switcher") else configured
         if self.player_a:
             self.player_a.set_fps(effective)
         if self.player_b:
@@ -852,6 +925,13 @@ class RendererApp(Gtk.Application):
             )
 
     def do_shutdown(self):
+        if self._monitor_sync_id:
+            GLib.Source.remove(self._monitor_sync_id)
+            self._monitor_sync_id = 0
+        if self._monitor_model is not None and self._monitors_changed_id:
+            self._monitor_model.disconnect(self._monitors_changed_id)
+            self._monitors_changed_id = 0
+            self._monitor_model = None
         self._switch_token += 1
         self._cancel_pending_stop()
         self._cancel_long_pause()

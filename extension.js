@@ -149,6 +149,15 @@ export default class LiveEngineExtension extends Extension {
         const afterShellReady = () => {
             if (!this._enabled)
                 return;
+            // Install the background hook before waiting for the renderer
+            // startup delay. GNOME may create overview BackgroundActors during
+            // that delay; the patcher records them and swaps in the live clone
+            // as soon as the renderer actor becomes available.
+            try {
+                this._bgPatcher.enable();
+            } catch (e) {
+                Log.warn(`Could not install background patch early: ${e.message}`);
+            }
             let idlePasses = 0;
             this._startupIdleId = GLib.idle_add(GLib.PRIORITY_LOW, () => {
                 if (!this._enabled) {
